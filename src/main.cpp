@@ -38,12 +38,13 @@ TaskHandle_t Task1;
 TaskHandle_t Task2;
 
 const char* WEIGHTS_FILE = "/nn_weights.dat";
-unsigned long lastActionChangeTime = 0;
 int currentAction = -1;
-const unsigned long STUCK_THRESHOLD = 5000;
-float stuckPenaltyFactor = 1.0;
 const float MIN_REWARD_FACTOR = 0.1;
-const float REWARD_DECAY_RATE = 0.9;
+const float REWARD_DECAY_RATE = 0.5; // Increased decay rate for more effective penalty
+// Action repetition counters
+unsigned long actionCounters[3] = {0, 0, 0}; // For forward, backward, turn
+const unsigned long ACTION_REPETITION_THRESHOLD = 200; // Lower threshold to apply penalty sooner
+float repetitionPenaltyFactor = 1.0;
 
 LiquidCrystal_I2C lcd(0x27,16,2);
 
@@ -103,12 +104,14 @@ void setup() {
   nn->build_nn();
   nn->initWeightStorage();
   
-  if (!nn->loadWeights(WEIGHTS_FILE)) {
-    Serial.println("Using neural network with random weights...");
-    nn->saveWeights(WEIGHTS_FILE);
-  } else {
-    Serial.println("Neural network weights loaded from storage.");
-  }
+  // Loading weights
+  
+  // if (!nn->loadWeights(WEIGHTS_FILE)) {
+  //   Serial.println("Using neural network with random weights...");
+  //   nn->saveWeights(WEIGHTS_FILE);
+  // } else {
+  //   Serial.println("Neural network weights loaded from storage.");
+  // }
   
   VectorXf input(2);
   input << 0.5, 0.5;
@@ -219,6 +222,8 @@ void action(void * pvParameters) {
   Serial.println("Action task running on core " + String(xPortGetCoreID()));
   
   unsigned long lastSaveTime = millis();  // Track when we last saved weights
+  unsigned long lastCounterResetTime = millis(); // Track when we last reset counters
+  const unsigned long COUNTER_RESET_INTERVAL = 3600000; // Reset counters every hour (3600000 ms)
   
   for(;;) {
     unsigned long currentTime = millis();
@@ -289,54 +294,99 @@ void action(void * pvParameters) {
         }
       }
       
-      // Implement stuck detection and decreasing reward system
+      
+      // Implement reward decay for repetitive actions
       float rewardFactor = 1.0;  // Default reward factor
       
-      // Check if the action has changed
-      // if (highestOutput != currentAction) {
-      //   // Action has changed, reset penalty and timer
-      //   currentAction = highestOutput;
-      //   lastActionChangeTime = currentTime;
-      //   stuckPenaltyFactor = 1.0;
-      //   Serial.println("Action changed - resetting stuck penalty");
-      // } else {
-      //   // Same action - check if stuck
-      //   unsigned long stuckTime = currentTime - lastActionChangeTime;
-      //   if (stuckTime > STUCK_THRESHOLD) {
-      //     // We're stuck in the same action for too long
-      //     // Apply decreasing reward by updating the penalty factor
-      //     stuckPenaltyFactor = max(MIN_REWARD_FACTOR, stuckPenaltyFactor * REWARD_DECAY_RATE);
-      //     Serial.print("Stuck in action ");
-      //     Serial.print(currentAction);
-      //     Serial.print(" for ");
-      //     Serial.print(stuckTime / 1000);
-      //     Serial.print("s - Reducing reward factor to ");
-      //     Serial.println(stuckPenaltyFactor);
-      //   }
-      // }
+      // Track current action for information only
+      if (highestOutput != currentAction) {
+        // Action has changed
+        currentAction = highestOutput;
+        Serial.println("Action changed");
+      }
       
-      // rewardFactor = stuckPenaltyFactor;  // Apply the penalty to the reward
+      // Increment action counter for the current action
+      actionCounters[highestOutput]++;
+      
+      // Output current action repetition count
+      Serial.print("Current action (");
+      switch(highestOutput) {
+        case 0: Serial.print("Forward"); break;
+        case 1: Serial.print("Backward"); break;
+        case 2: Serial.print("Turn"); break;
+      }
+      Serial.print(") repetitions: ");
+      Serial.println(actionCounters[highestOutput]);
+      
+      // Calculate repetition penalty for each action individually
+      float actionPenaltyFactors[3] = {1.0, 1.0, 1.0};
+      
+      for (int i = 0; i < 3; i++) {
+        if (actionCounters[i] >= ACTION_REPETITION_THRESHOLD) {
+          // Calculate penalty based on how much the counter exceeds the threshold
+          float excessRatio = (float)(actionCounters[i] - ACTION_REPETITION_THRESHOLD) / ACTION_REPETITION_THRESHOLD;
+          // Apply exponential decay with a minimum floor
+          actionPenaltyFactors[i] = max(MIN_REWARD_FACTOR, exp(-excessRatio * REWARD_DECAY_RATE));
+          
+          if (i == highestOutput) {
+            Serial.print("Action ");
+            Serial.print(i);
+            Serial.print(" performed ");
+            Serial.print(actionCounters[i]);
+            Serial.print(" times - Penalty factor: ");
+            Serial.println(actionPenaltyFactors[i]);
+          }
+        }
+      }
+      
+      // Store the global repetition penalty for logging
+      repetitionPenaltyFactor = actionPenaltyFactors[highestOutput];
+      
+      // Create adjusted expected output based on repetition penalties
+      // Initialize expected output with zeros
+      expectedOutput = VectorXf::Zero(3);
       
       // Simplified learning approach with adjusted reward factor:
       if (cm < VERY_NEAR_THRESHOLD && highestOutput != 1 && backCm < VERY_NEAR_THRESHOLD && highestOutput != 0) {
+        // Calculate adjusted reward for turning
         expectedOutput(2) = 1.0; // Turn
         Serial.println("VERY NEAR OBSTACLE DETECTED! Training to turn");
-        // Apply reinforcement learning with adjusted reward
-        nn->normalized_reinforced_train(0.01, 0.9 * rewardFactor, expectedOutput);
+        
+        // Apply reinforcement learning with adjusted reward based on repetition
+        float adjustedReward = 0.9 * actionPenaltyFactors[2];
+        Serial.print("Using adjusted reward for turn: ");
+        Serial.println(adjustedReward);
+        nn->normalized_reinforced_train(0.01, adjustedReward, expectedOutput);
       } else if (cm < VERY_NEAR_THRESHOLD && highestOutput != 1) {
+        // Train to back up
         expectedOutput(1) = 1.0; // Back up
         Serial.println("CRASH DETECTED! Training to back up");
+        
         // Apply reinforcement learning with adjusted reward
-        nn->normalized_reinforced_train(0.01, 0.9 * rewardFactor, expectedOutput);
+        float adjustedReward = 0.9 * actionPenaltyFactors[1];
+        Serial.print("Using adjusted reward for backing up: ");
+        Serial.println(adjustedReward);
+        nn->normalized_reinforced_train(0.01, adjustedReward, expectedOutput);
       } else if (backCm < VERY_NEAR_THRESHOLD && highestOutput != 0) {
-        expectedOutput(0) = 1.0;
-        Serial.println("BACK OBSTACLE DETECTED! Training to go forward");
-        // Apply reinforcement learning with adjusted reward
-        nn->normalized_reinforced_train(0.01, 0.9 * rewardFactor, expectedOutput);
-      } else if (cm > 100 && backCm > 100 && highestOutput != 0) {
+        // Train to go forward
         expectedOutput(0) = 1.0; // Forward
-        Serial.println("Clear path detected - Providing small reward");
-        nn->normalized_reinforced_train(0.01, 0.2 * rewardFactor, expectedOutput);
+        Serial.println("BACK OBSTACLE DETECTED! Training to go forward");
+        
+        // Apply reinforcement learning with adjusted reward
+        float adjustedReward = 0.9 * actionPenaltyFactors[0];
+        Serial.print("Using adjusted reward for forward: ");
+        Serial.println(adjustedReward);
+        nn->normalized_reinforced_train(0.01, adjustedReward, expectedOutput);
+      } else if (cm > 100 && backCm > 100 && highestOutput != 0) {
+        // Train to go forward in clear path
+        expectedOutput(0) = 1.0; // Forward
+        Serial.println("Clear path detected - Providing reward for exploration");
+        
+        // Apply reinforcement learning with smaller base reward for this scenario
+        float adjustedReward = 0.2 * actionPenaltyFactors[0];
+        Serial.print("Using adjusted reward for exploration: ");
+        Serial.println(adjustedReward);
+        nn->normalized_reinforced_train(0.01, adjustedReward, expectedOutput);
       } else {
         if (cm < VERY_NEAR_THRESHOLD && highestOutput == 1) {
           Serial.println("- Already backing up from obstacle");
@@ -354,6 +404,27 @@ void action(void * pvParameters) {
       Serial.print(output(1));
       Serial.print(" Turn=");
       Serial.println(output(2));
+      
+      // Print action counters occasionally
+      if (currentTime % 5000 < 50) { // Print every ~5 seconds
+        Serial.println("=== Action Statistics ===");
+        Serial.print("Forward: count=");
+        Serial.print(actionCounters[0]);
+        Serial.print(", penalty=");
+        Serial.println(actionPenaltyFactors[0], 4);
+        
+        Serial.print("Backward: count=");
+        Serial.print(actionCounters[1]);
+        Serial.print(", penalty=");
+        Serial.println(actionPenaltyFactors[1], 4);
+        
+        Serial.print("Turn: count=");
+        Serial.print(actionCounters[2]);
+        Serial.print(", penalty=");
+        Serial.println(actionPenaltyFactors[2], 4);
+        Serial.println("========================");
+      }
+      
       lcd.setCursor(0,0);
       lcd.print("MicroNet 1.0v");
       lcd.setCursor(0,1);
@@ -399,6 +470,17 @@ void action(void * pvParameters) {
         Serial.println("Saving neural network weights...");
         nn->saveWeights(WEIGHTS_FILE);
         lastSaveTime = currentTime;
+      }
+      
+      // Reset action counters and penalty factors periodically
+      if (currentTime - lastCounterResetTime > COUNTER_RESET_INTERVAL) {
+        Serial.println("Resetting action counters and penalty factors...");
+        for (int i = 0; i < 3; i++) {
+          actionCounters[i] = 0; // Reset counters to 0
+        }
+        repetitionPenaltyFactor = 1.0; // Reset repetition penalty
+        lastCounterResetTime = currentTime;
+        Serial.println("All action counters and penalties have been reset");
       }
     }
     

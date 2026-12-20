@@ -1,6 +1,7 @@
 {
     "idf.pythonInstallPath": "/usr/bin/python",
     "files.associations": {
-        "chrono": "cpp"
+        "chrono": "cpp",
+        "cmath": "cpp"
     }
 }

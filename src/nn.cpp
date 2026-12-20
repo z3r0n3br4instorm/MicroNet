@@ -160,7 +160,6 @@ void NeuralNetwork::normalized_reinforced_train(float learning_rate, float rewar
     output_layer_weights += output_weight_deltas;
     output_layer_bias += policy_gradients;
     
-    // Propagate the gradients backward through the network
     VectorXf next_layer_gradients = policy_gradients;
     
     for (int i = hidden_layers - 1; i >= 0; i--) {
